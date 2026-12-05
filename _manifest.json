@@ -2,8 +2,8 @@
   "manifest_version": 2,
   "id": "fulawa.maibot-expenses-summary-plus",
   "name": "麦麦财务总结优化",
-  "version": "2.0.11",
-  "description": "统计当天模型调用次数和花费，支持按量/订阅/混合三种计费口径（续费日周期、自动汇率），以默认或麦晨风模式生成转发消息财报。v2.0 起改为定时抓取官方价格页、按缓存命中/未命中/输出三分与峰谷时段计价，支持超阈值挂起与管理员确认，并可用真实牌价重建账本。v2.0.2 起比价前先按币种归一化，避免 USD/CNY 混比造成误报。v2.0.8 让 /价格刷新 成功后也发一张价目表卡片。v2.0.10 修复价带错配导致的变更卡自相矛盾，并在卡片上标注供应商。v2.0.11 接入中国法定节假日与调休日历，峰谷时段判定不再误算节假日和补班日。",
+  "version": "2.1.0",
+  "description": "统计当天模型调用次数与花费：按官方牌价逐小时计价（缓存命中/未命中/输出三分、峰谷时段、法定节假日），支持按量 / 固定月费订阅 / 混合三种计费口径与账本人工修正；输出今日财报图与近期消耗趋势（按任务拆分，竖屏/大屏），可定时推送到群、可附在每日财报里。仅适配 MaiBot 1.2.x（实测 1.2.3），不兼容 1.3+ / 当前最新 1.4.9。",
   "author": {
     "name": "fulawa",
     "url": "https://github.com/ji-or-ji"
@@ -33,6 +33,7 @@
     "chat.get_stream_by_group_id",
     "chat.get_stream_by_user_id",
     "chat.open_session",
+    "config.get",
     "render.html2png",
     "llm.generate",
     "statistics.local.model_trend",

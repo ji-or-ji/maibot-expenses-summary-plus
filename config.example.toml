@@ -13,6 +13,21 @@ show_commands = true
 # 自定义指令清单文本；留空使用内置默认
 commands_hint = ""
 
+[trend]
+# 近期消耗分析（/消耗）：近 N 天每日成本趋势 + 今日开销按任务拆分
+# 是否把这张图附在每日财报的财报图下面（默认关闭）
+in_report = false
+# portrait=竖屏（默认，适配手机）；wide=大屏（适配电脑）
+layout = "portrait"
+# 财报附图的版式；留空跟随 layout（默认竖屏）
+report_layout = ""
+# 趋势天数（3-90）
+days = 30
+# 卡片标题
+title = "近期消耗分析"
+# 今日任务展示条数，其余合并为「其他」
+top_tasks = 6
+
 [permission]
 query_admin_only = false
 admins = []

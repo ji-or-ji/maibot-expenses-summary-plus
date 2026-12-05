@@ -4,3 +4,5 @@ data/
 exchange_rate.json
 /config.toml
 *.bak*
+
+_preview/

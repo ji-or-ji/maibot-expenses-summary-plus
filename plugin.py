@@ -26,7 +26,7 @@ try:
     from zoneinfo import ZoneInfo
 except Exception:  # pragma: no cover - Python < 3.9
     ZoneInfo = None  # type: ignore[assignment]
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -58,6 +58,16 @@ except ImportError:  # Allows local syntax checks without the MaiBot SDK.
 REPORT_MODE_DEFAULT = "default"
 REPORT_MODE_MAICHENFENG = "maichenfeng"
 
+# 消耗分析版式：portrait 竖屏（默认，适配手机）、wide 大屏（适配电脑）
+# 版式词写死在正则里，不能放宽成 .*，否则会吞掉 /消耗修正 这类以「消耗」开头的账本指令
+TREND_COMMAND_PATTERN = (
+    r"^/(?:消耗趋势|近期消耗|expensetrend|消耗)\s*"
+    r"(?:大屏|横屏|横版|电脑|wide|desktop|landscape|竖屏|竖版|手机|portrait|phone|mobile)?$"
+)
+
+LAYOUT_PORTRAIT = "portrait"
+LAYOUT_WIDE = "wide"
+
 
 @dataclass
 class ModelCost:
@@ -87,6 +97,45 @@ class FunElements:
     location: str
     went_to: str
     poem: str
+
+
+@dataclass
+class TrendDay:
+    """趋势图里的一天。"""
+
+    day: str
+    cost: float = 0.0
+    requests: int = 0
+
+
+@dataclass
+class TaskCost:
+    """今日开销按任务（task_name）聚合的一行。"""
+
+    name: str
+    label: str
+    cost: float = 0.0
+    requests: int = 0
+
+
+@dataclass
+class TrendData:
+    """近期消耗分析的数据包。"""
+
+    days: list[TrendDay] = field(default_factory=list)
+    tasks: list[TaskCost] = field(default_factory=list)
+    week_tasks: list[TaskCost] = field(default_factory=list)
+    total_cost: float = 0.0
+    total_requests: int = 0
+    today_cost: float = 0.0
+    today_requests: int = 0
+    week_cost: float = 0.0
+    prev_week_cost: float = 0.0
+    today_hit: int = 0
+    today_miss: int = 0
+    today_out: int = 0
+    note: str = ""
+    warnings: list[str] = field(default_factory=list)
 
 
 class ReportConfig(PluginConfigBase):
@@ -261,6 +310,37 @@ class PricingConfig(PluginConfigBase):
 #     file_location: str = Field(default="audio.mp3", title="音频文件路径")
 
 
+class TrendConfig(PluginConfigBase):
+    """近期消耗分析（/消耗）的配置。"""
+
+    in_report: bool = Field(
+        default=False,
+        title="财报附带消耗分析",
+        description="开启后，每日财报的图上会再附一张近期消耗分析图（默认关闭）",
+    )
+    report_layout: str = Field(
+        default="",
+        title="财报附图的版式",
+        description="留空则跟随 layout（默认竖屏）；也可单独指定 portrait / wide",
+    )
+    layout: str = Field(
+        default=LAYOUT_PORTRAIT,
+        title="默认版式",
+        description="portrait=竖屏（适配手机）；wide=大屏（适配电脑）",
+    )
+    days: int = Field(
+        default=30,
+        title="趋势天数",
+        description="近 N 天的消耗趋势，3-90",
+    )
+    title: str = Field(default="近期消耗分析", title="标题")
+    top_tasks: int = Field(
+        default=6,
+        title="今日任务展示条数",
+        description="今日开销按任务排行展示前 N 项，其余合并为「其他」",
+    )
+
+
 class PluginMetaConfig(PluginConfigBase):
     config_version: str = Field(default="2.0.0", title="配置文件版本")
 
@@ -274,6 +354,7 @@ class ExpensesSummaryConfig(PluginConfigBase):
     ledger: LedgerConfig = Field(default_factory=LedgerConfig, title="账本")
     billing: BillingConfig = Field(default_factory=BillingConfig, title="计费模式")
     pricing: PricingConfig = Field(default_factory=PricingConfig, title="牌价计费")
+    trend: TrendConfig = Field(default_factory=TrendConfig, title="消耗分析")
     # audio: AudioConfig = Field(default_factory=AudioConfig, title="音频")
 
 
@@ -397,6 +478,109 @@ class ExpensesSummaryPlugin(MaiBotPlugin):
         await _send_command_response(self.ctx, response, target_stream_id)
         return True, response, True
 
+    @Command(
+        name="expenses_trend_cmd",
+        description="近期消耗分析（近 N 天趋势 + 今日按任务开销）",
+        pattern=TREND_COMMAND_PATTERN,
+    )
+    async def expenses_trend_command(
+        self,
+        ctx: Any = None,
+        message: Any = None,
+        stream_id: Optional[str] = None,
+        chat_stream: Any = None,
+        *_args: Any,
+        **kwargs: Any,
+    ) -> tuple[bool, str, bool]:
+        target_stream_id = _first_present(
+            stream_id,
+            _get_stream_id(ctx),
+            _get_stream_id(message),
+            _get_stream_id(chat_stream),
+            _get_stream_id(kwargs),
+        )
+        config = self._get_config()
+        if not _can_query(config, ctx, message, kwargs):
+            response = "你没有权限使用消耗统计命令"
+            await _send_command_response(self.ctx, response, target_stream_id)
+            return True, response, True
+
+        layout_text = _extract_layout_argument(message, kwargs)
+        layout = _normalize_layout(layout_text)
+        if not layout and layout_text:
+            response = "未识别的版式，可用：/消耗、/消耗 大屏、/消耗 竖屏"
+            await _send_command_response(self.ctx, response, target_stream_id)
+            return True, response, True
+        if not layout:
+            layout = _normalize_layout(getattr(config.trend, "layout", "")) or LAYOUT_PORTRAIT
+
+        sent = await self._send_trend(self.ctx, target_stream_id, layout)
+        return sent, "已发送近期消耗分析" if sent else "消耗分析发送失败", True
+
+    @Tool(
+        name="expenses_trend",
+        description=(
+            "生成并发送近期消耗分析图：近 N 天每日消耗趋势 + 今日开销按任务拆分。"
+            "用户问最近花了多少钱、消耗趋势、钱花在哪些环节时调用。"
+        ),
+    )
+    async def expenses_trend_tool(
+        self,
+        ctx: Any = None,
+        stream_id: Optional[str] = None,
+        *_args: Any,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        target_stream_id = _first_present(
+            stream_id,
+            _get_stream_id(ctx),
+            _get_stream_id(kwargs),
+        )
+        config = self._get_config()
+        if not _can_query(config, ctx, None, kwargs):
+            return {
+                "success": False,
+                "content": "当前配置下没有权限生成消耗分析。",
+                "metadata": {"pause_execution": False},
+            }
+        layout = _normalize_layout(getattr(config.trend, "layout", "")) or LAYOUT_PORTRAIT
+        sent = await self._send_trend(self.ctx, target_stream_id, layout)
+        return {
+            "success": sent,
+            "content": (
+                "近期消耗分析已生成并发送。不要再额外复述数据，下一步等待用户新消息。"
+                if sent
+                else "近期消耗分析生成完成但发送失败。"
+            ),
+            "metadata": {"pause_execution": sent},
+        }
+
+    async def _send_trend(self, ctx: Any, stream_id: Optional[str], layout: str) -> bool:
+        """生成并发送近期消耗分析卡片。"""
+        config = self._get_config()
+        trend_config = getattr(config, "trend", None)
+        data = _collect_trend_data(config)
+        html_doc = _build_trend_html(
+            data,
+            layout,
+            len(data.days) or int(getattr(trend_config, "days", 30) or 30),
+            str(getattr(trend_config, "title", "") or "近期消耗分析"),
+        )
+        image = await _render_html_image(ctx, html_doc, _layout_width(layout))
+        opening = _trend_summary_text(data)
+        if image is None or not _extract_image_base64(image):
+            # 渲染不可用时退回纯文本，至少让数据发得出去
+            await _send_command_response(ctx, opening, stream_id)
+            return True
+        nickname = (config.report.nickname or "").strip() or (await _resolve_bot_nickname(ctx)) or "麦麦"
+        nodes = [
+            _make_forward_node("text", opening, nickname=nickname),
+            _image_node(image, nickname=nickname),
+        ]
+        if config.report.use_forward_message:
+            return await _send_forward(ctx, nodes, stream_id)
+        return await _send_plain_messages(ctx, nodes, stream_id)
+
     @Tool(
         name="expenses_summary",
         description="生成并发送今日模型调用次数与成本财报，可用于公开收入、财务总结、趣味汇报等场景。",
@@ -413,6 +597,14 @@ class ExpensesSummaryPlugin(MaiBotPlugin):
             _get_stream_id(ctx),
             _get_stream_id(kwargs),
         )
+        config = self._get_config()
+        # 工具与命令同口径鉴权：否则 query_admin_only 打开后，模型仍可绕过命令直接出图。
+        if not _can_query(config, ctx, None, kwargs):
+            return {
+                "success": False,
+                "content": "当前配置下没有权限生成财报。",
+                "metadata": {"pause_execution": False},
+            }
         sent = await self._send_report(self.ctx, target_stream_id)
         return {
             "success": sent,
@@ -890,9 +1082,12 @@ class ExpensesSummaryPlugin(MaiBotPlugin):
         _apply_billing(config, data)
         _record_today_cost(data.total_cost)
         image = await _render_report_image(ctx, data, mode, config.report.title, ledger_enabled=config.ledger.enabled)
+        extra_images = await _render_report_trend_image(ctx, config)
         fun = await _generate_fun_elements(ctx, config) if mode == REPORT_MODE_MAICHENFENG else None
         nickname = (config.report.nickname or "").strip() or (await _resolve_bot_nickname(ctx)) or "麦麦"
-        nodes = _build_forward_nodes(data, image, mode, config, fun, nickname=nickname)
+        nodes = _build_forward_nodes(
+            data, image, mode, config, fun, nickname=nickname, extra_images=extra_images
+        )
         if config.report.use_forward_message:
             sent = await _send_forward(ctx, nodes, stream_id)
         else:
@@ -1807,12 +2002,14 @@ def _build_forward_nodes(
     config: ExpensesSummaryConfig,
     fun: Optional[FunElements] = None,
     nickname: str = "麦麦",
+    extra_images: Optional[list[Any]] = None,
 ) -> list[dict[str, Any]]:
     opening = _build_opening(data, mode, config, fun)
     thanks = _build_thanks(data, config, fun)
     nodes = [
         _make_forward_node("text", opening, nickname=nickname),
         _image_node(image, nickname=nickname),
+        *[_image_node(extra, nickname=nickname) for extra in (extra_images or [])],
         _make_forward_node("text", thanks, nickname=nickname),
     ]
     hint = _build_commands_hint(config)
@@ -1824,6 +2021,7 @@ def _build_forward_nodes(
 DEFAULT_COMMANDS_HINT = (
     "📖 可用指令（标「管理」的仅管理员可用）\n"
     "/今日财报　重新生成财报\n"
+    "/消耗 [大屏|竖屏]　近 30 天消耗趋势与今日任务开销\n"
     "/账本　累计账本与今日明细\n"
     "/投喂史　历史投喂记录\n"
     "/记账 <金额> [备注]　记一笔投喂（管理）\n"
@@ -2558,7 +2756,9 @@ def _usage_schema_ok(connection: Any) -> bool:
 
 
 def _open_usage_db(db_path: Path) -> Any:
-    uri = "file:///" + db_path.as_posix().lstrip("/")
+    # mode=ro 让「只读」由 SQLite 打开层把住（写语句直接报错），
+    # 不只依赖 PRAGMA query_only；与 README 里的描述保持一致。
+    uri = "file:///" + db_path.as_posix().lstrip("/") + "?mode=ro"
     connection = sqlite3.connect(uri, uri=True, timeout=10)
     connection.execute("PRAGMA query_only = 1")
     return connection
@@ -2974,6 +3174,788 @@ def _compute_cost_range(
     if missing:
         warnings.append("未匹配到牌价，按麦麦原生 cost 兜底：" + "、".join(sorted(missing)[:8]))
     return total, per_model, per_day, warnings
+
+
+# ---------------------------------------------------------------------------
+# 近期消耗分析（/消耗）
+#
+# 与今日财报的区别：财报看「今天按模型」，这里看「近 N 天按天」与「今天按任务」。
+# task_name 才是开销的真正动因（planner 一次决策就吃掉大半），按模型分只能说明
+# 用了哪个渠道，不能回答「钱花在哪些环节」。
+# ---------------------------------------------------------------------------
+
+_TREND_TASK_LABELS = {
+    "planner": "决策规划",
+    "replyer": "生成回复",
+    "expression_use": "表达选择",
+    "learner": "表达学习",
+    "mid_memory": "中期记忆",
+    "memory": "长期记忆",
+    "utils": "工具调用",
+    "vlm": "图像理解",
+    "emoji": "表情选择",
+    "emoji.see": "表情识别",
+    "image": "图片理解",
+    "embedding": "向量嵌入",
+    "asr": "语音识别",
+    "tts": "语音合成",
+    "subscription": "订阅分摊",
+    "other": "其他",
+}
+
+_TREND_LAYOUT_WIDTH = {LAYOUT_PORTRAIT: 750, LAYOUT_WIDE: 1400}
+
+
+def _task_display_label(name: str) -> str:
+    key = str(name or "").strip().lower()
+    if not key:
+        return "其他"
+    return _TREND_TASK_LABELS.get(key, str(name).strip())
+
+
+def _layout_width(layout: str) -> int:
+    return _TREND_LAYOUT_WIDTH.get(_normalize_layout(layout), _TREND_LAYOUT_WIDTH[LAYOUT_PORTRAIT])
+
+
+def _trend_task_expression(connection: Any) -> str:
+    """按当前表结构选任务维度的 SQL 片段。
+
+    task_name / request_type 都不是插件 API 承诺的公开列，宿主改表时不能直接报错，
+    缺列就退一层：task_name → request_type → 无任务维度（仍然能出趋势图）。
+    """
+    try:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(llm_usage)").fetchall()}
+    except Exception:
+        columns = set()
+    if "task_name" in columns and "request_type" in columns:
+        return "COALESCE(NULLIF(task_name, ''), NULLIF(request_type, ''), '') AS task"
+    if "task_name" in columns:
+        return "COALESCE(NULLIF(task_name, ''), '') AS task"
+    if "request_type" in columns:
+        return "COALESCE(NULLIF(request_type, ''), '') AS task"
+    return "'' AS task"
+
+
+def _query_usage_breakdown(
+    db_path: Path,
+    start_text: str,
+    end_text: str,
+    models: Any,
+) -> Optional[list[dict[str, Any]]]:
+    """按 (小时, 任务, 模型) 聚合账单。
+
+    粒度保持到小时，因为 DeepSeek 这类模型有峰谷两档价，按天聚合会让
+    _select_band 拿到零点那个时刻去选价带，白天的高峰时段会被误按空闲价算。
+    """
+    tier_sql, tier_params = _build_tier_expression(models)
+    try:
+        connection = _open_usage_db(db_path)
+    except Exception:
+        return None
+    if not _usage_schema_ok(connection):
+        try:
+            connection.close()
+        except Exception:
+            pass
+        return None
+    sql = (
+        "SELECT strftime('%Y-%m-%d %H', timestamp) AS bucket, "
+        + _trend_task_expression(connection)
+        + ", model_name, model_assign_name, model_api_provider_name AS provider, "
+        + tier_sql
+        + ", COUNT(*) AS reqs, SUM(prompt_tokens) AS pt, "
+        "SUM(prompt_cache_hit_tokens) AS hit, SUM(prompt_cache_miss_tokens) AS miss, "
+        "SUM(completion_tokens) AS out, SUM(total_tokens) AS tokens, SUM(cost) AS native_cost "
+        "FROM llm_usage WHERE timestamp >= ? AND timestamp < ? "
+        "GROUP BY bucket, task, model_name, model_assign_name, provider, tier"
+    )
+    try:
+        cursor = connection.execute(sql, (*tier_params, start_text, end_text))
+        columns = [item[0] for item in cursor.description]
+        return [dict(zip(columns, row)) for row in cursor.fetchall()]
+    except Exception:
+        return None
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
+
+
+def _row_cost_from_prices(
+    row: dict[str, Any],
+    models: Any,
+    billing: Any,
+    rate_cache: dict[str, float],
+) -> Optional[float]:
+    """用牌价算一行的成本；没有可用牌价时返回 None，由调用方退回原生 cost。"""
+    provider = str(row.get("provider") or "")
+    model = str(row.get("model_name") or "")
+    entry = models.get(_price_key(provider, model)) if isinstance(models, dict) else None
+    if not isinstance(entry, dict) or not entry.get("bands"):
+        return None
+    try:
+        tier = int(row.get("tier") or 0)
+    except (TypeError, ValueError):
+        tier = 0
+    hit = float(row.get("hit") or 0)
+    miss = float(row.get("miss") or 0)
+    out = float(row.get("out") or 0)
+    prompt_tokens = float(row.get("pt") or 0)
+    if hit + miss <= 0 and prompt_tokens > 0:
+        miss = prompt_tokens
+    moment = _parse_bucket_datetime(row.get("bucket"))
+    if moment is None:
+        return None
+    band = _select_band(entry.get("bands"), moment, tier)
+    if band is None:
+        return None
+    cost = (
+        hit / 1_000_000 * float(band.get("cache_hit", 0) or 0)
+        + miss / 1_000_000 * float(band.get("cache_miss", 0) or 0)
+        + out / 1_000_000 * float(band.get("output", 0) or 0)
+    )
+    if str(entry.get("currency", "CNY")).upper() == "USD":
+        rate = float(rate_cache.get("rate", 0.0) or 0.0)
+        if rate <= 0:
+            rate = _get_exchange_rate(billing) if billing is not None else 0.0
+            if rate <= 0:
+                rate = float(getattr(billing, "exchange_rate", 0) or 0) or 7.2
+            rate_cache["rate"] = rate
+        cost *= rate
+    return cost
+
+
+def _collect_trend_data(config: Any) -> TrendData:
+    """collection 阶段：拉近 N 天按天成本与今日按任务成本。"""
+    trend_config = getattr(config, "trend", None)
+    days_count = int(getattr(trend_config, "days", 30) or 30)
+    days_count = max(3, min(days_count, 90))
+    top_tasks = int(getattr(trend_config, "top_tasks", 6) or 6)
+    top_tasks = max(1, min(top_tasks, 12))
+
+    today = date.today()
+    first_day = today - timedelta(days=days_count - 1)
+    day_map: dict[str, TrendDay] = {}
+    for offset in range(days_count):
+        key = (first_day + timedelta(days=offset)).strftime("%Y-%m-%d")
+        day_map[key] = TrendDay(day=key)
+    today_key = today.strftime("%Y-%m-%d")
+    week_start_key = (today - timedelta(days=6)).strftime("%Y-%m-%d")
+
+    db_path = _resolve_db_path()
+    if db_path is None:
+        return TrendData(days=list(day_map.values()), note="未找到账单数据库")
+
+    pricing = getattr(config, "pricing", None)
+    models: dict[str, Any] = {}
+    if pricing is not None and bool(getattr(pricing, "enabled", False)):
+        try:
+            models = _active_price_models() or {}
+        except Exception:
+            models = {}
+
+    rows = _query_usage_breakdown(
+        db_path,
+        first_day.strftime("%Y-%m-%d 00:00:00"),
+        (today + timedelta(days=1)).strftime("%Y-%m-%d 00:00:00"),
+        models,
+    )
+    if rows is None:
+        return TrendData(days=list(day_map.values()), note="账单数据库不可读，消耗统计已跳过")
+
+    billing = getattr(config, "billing", None)
+    exclude = _subscription_keywords(config)
+    rate_cache: dict[str, float] = {"rate": 0.0}
+    task_map: dict[str, TaskCost] = {}
+    week_task_map: dict[str, TaskCost] = {}
+    missing: set[str] = set()
+    total = 0.0
+    total_requests = 0
+    today_hit = 0
+    today_miss = 0
+    today_out = 0
+
+    def _task_bucket(store: dict[str, TaskCost], name: str) -> TaskCost:
+        item = store.get(name)
+        if item is None:
+            item = TaskCost(name=name, label=_task_display_label(name))
+            store[name] = item
+        return item
+
+    for row in rows:
+        provider = str(row.get("provider") or "")
+        model = str(row.get("model_name") or "")
+        requests = int(row.get("reqs") or 0)
+        native = float(row.get("native_cost") or 0.0)
+        bucket = str(row.get("bucket") or "")
+        day_key = bucket[:10]
+        total_requests += requests
+        if exclude:
+            identity = "{}|{}|{}".format(provider, model, row.get("model_assign_name") or "")
+            if any(word and word in identity for word in exclude):
+                continue
+        cost = _row_cost_from_prices(row, models, billing, rate_cache)
+        if cost is None:
+            cost = native
+            if models:
+                missing.add(f"{provider}/{model}")
+        total += cost
+        day = day_map.get(day_key)
+        if day is not None:
+            day.cost += cost
+            day.requests += requests
+        task_name = str(row.get("task") or "").strip()
+        if day_key == today_key:
+            task = _task_bucket(task_map, task_name)
+            task.cost += cost
+            task.requests += requests
+            today_hit += int(row.get("hit") or 0)
+            today_miss += int(row.get("miss") or 0)
+            today_out += int(row.get("out") or 0)
+        if day_key >= week_start_key:
+            week_task = _task_bucket(week_task_map, task_name)
+            week_task.cost += cost
+            week_task.requests += requests
+
+    # 订阅口径：每天补上订阅费日均，与今日财报的总成本口径保持一致
+    today_day = day_map.get(today_key)
+    for day in day_map.values():
+        extra = _daily_subscription_cost(config, day.day)
+        if not extra:
+            continue
+        day.cost += extra
+        total += extra
+        if day.day == today_key:
+            _task_bucket(task_map, "subscription").cost += extra
+        if day.day >= week_start_key:
+            _task_bucket(week_task_map, "subscription").cost += extra
+
+    tasks = [item for item in task_map.values() if item.cost > 0]
+    tasks.sort(key=lambda item: (-item.cost, -item.requests))
+    if len(tasks) > top_tasks:
+        rest = tasks[top_tasks:]
+        tasks = tasks[:top_tasks] + [
+            TaskCost(
+                name="other",
+                label=_task_display_label("other"),
+                cost=sum(item.cost for item in rest),
+                requests=sum(item.requests for item in rest),
+            )
+        ]
+
+    week_tasks = [item for item in week_task_map.values() if item.cost > 0]
+    week_tasks.sort(key=lambda item: (-item.cost, -item.requests))
+    if len(week_tasks) > 5:
+        rest = week_tasks[5:]
+        week_tasks = week_tasks[:5] + [
+            TaskCost(
+                name="other",
+                label=_task_display_label("other"),
+                cost=sum(item.cost for item in rest),
+                requests=sum(item.requests for item in rest),
+            )
+        ]
+
+    day_list = list(day_map.values())
+    week_cost = sum(item.cost for item in day_list[-7:])
+    prev_week_cost = sum(item.cost for item in day_list[-14:-7])
+
+    warnings: list[str] = []
+    if missing:
+        warnings.append("未匹配到牌价，按原生 cost 兜底：" + "、".join(sorted(missing)[:6]))
+    if models:
+        try:
+            active = _load_prices().get("active") or {}
+            note = "成本按官方牌价计算（牌价表 v{}）".format(str(active.get("version") or "?"))
+        except Exception:
+            note = "成本按官方牌价计算"
+    else:
+        note = "成本按麦麦原生口径统计"
+    if any(item.name == "subscription" for item in task_map.values()):
+        note += "；已计入订阅费日均"
+
+    return TrendData(
+        days=day_list,
+        tasks=tasks,
+        week_tasks=week_tasks,
+        total_cost=total,
+        total_requests=total_requests,
+        today_cost=today_day.cost if today_day else 0.0,
+        today_requests=today_day.requests if today_day else 0,
+        week_cost=week_cost,
+        prev_week_cost=prev_week_cost,
+        today_hit=today_hit,
+        today_miss=today_miss,
+        today_out=today_out,
+        note=note,
+        warnings=warnings,
+    )
+
+
+def _money_text(value: float) -> str:
+    value = float(value or 0.0)
+    if value >= 100:
+        return f"{value:.1f}"
+    if value >= 1:
+        return f"{value:.2f}"
+    return f"{value:.4f}"
+
+
+def _token_text(value: float) -> str:
+    value = float(value or 0)
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:.2f}M"
+    if value >= 1_000:
+        return f"{value / 1_000:.1f}K"
+    return f"{int(value)}"
+
+
+def _trend_chart_svg(days: list[TrendDay], width: int, height: int) -> str:
+    """柱状趋势图（纯内联 SVG，截图渲染不依赖 JS）。"""
+    if not days:
+        return ""
+    n = len(days)
+    pad_left, pad_right = 10, 10
+    pad_top, pad_bottom = 34, 34
+    inner_w = max(60.0, float(width - pad_left - pad_right))
+    chart_h = max(40.0, float(height - pad_top - pad_bottom))
+    baseline = pad_top + chart_h
+    max_cost = max([item.cost for item in days] + [0.0])
+    scale_max = max_cost if max_cost > 0 else 1.0
+    slot = inner_w / n
+    bar_w = max(3.0, min(38.0, slot * 0.56))
+    radius = min(4.0, bar_w / 2)
+    avg = sum(item.cost for item in days) / n
+    peak_index = max(range(n), key=lambda index: days[index].cost) if max_cost > 0 else -1
+
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+        f'viewBox="0 0 {width} {height}" role="img">',
+        '<defs>'
+        '<linearGradient id="trendBar" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0%" stop-color="#3fb3a6"/><stop offset="100%" stop-color="#0f766e"/></linearGradient>'
+        '<linearGradient id="trendBarPeak" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0%" stop-color="#d97706"/><stop offset="100%" stop-color="#92400e"/></linearGradient>'
+        '</defs>',
+    ]
+    for index in range(1, 4):
+        y = pad_top + chart_h * index / 4
+        parts.append(
+            f'<line x1="{pad_left}" y1="{y:.1f}" x2="{width - pad_right}" y2="{y:.1f}" '
+            'stroke="#e3ebec" stroke-width="1"/>'
+        )
+    for index, item in enumerate(days):
+        bar_h = max(2.0, chart_h * (item.cost / scale_max)) if item.cost > 0 else 2.0
+        x = pad_left + slot * index + (slot - bar_w) / 2
+        y = baseline - bar_h
+        fill = "url(#trendBarPeak)" if index == peak_index else ("url(#trendBar)" if item.cost > 0 else "#e6edee")
+        parts.append(
+            f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="{bar_h:.1f}" '
+            f'rx="{radius:.1f}" fill="{fill}"/>'
+        )
+    if avg > 0:
+        y = baseline - chart_h * (avg / scale_max)
+        parts.append(
+            f'<line x1="{pad_left}" y1="{y:.1f}" x2="{width - pad_right}" y2="{y:.1f}" '
+            'stroke="#93a4a7" stroke-width="1.5" stroke-dasharray="7 5"/>'
+        )
+        parts.append(
+            f'<text x="{width - pad_right}" y="{y - 8:.1f}" text-anchor="end" font-size="16" '
+            f'fill="#6b7c7f">日均 {_money_text(avg)}</text>'
+        )
+    if peak_index >= 0 and max_cost > 0:
+        x = pad_left + slot * peak_index + slot / 2
+        label_x = min(max(x, 52.0), float(width) - 52.0)
+        peak_y = baseline - chart_h * (days[peak_index].cost / scale_max) - 10
+        parts.append(
+            f'<text x="{label_x:.1f}" y="{peak_y:.1f}" text-anchor="middle" font-size="17" '
+            f'font-weight="700" fill="#92400e">{_money_text(max_cost)}</text>'
+        )
+    step = max(1, int(round(n / (6 if width < 1000 else 10))))
+    for index, item in enumerate(days):
+        if index % step and index != n - 1:
+            continue
+        x = pad_left + slot * index + slot / 2
+        x = min(max(x, 26.0), float(width) - 26.0)
+        parts.append(
+            f'<text x="{x:.1f}" y="{height - 10}" text-anchor="middle" font-size="16" '
+            f'fill="#7b8a8d">{item.day[5:]}</text>'
+        )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+_TREND_CSS = """
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: "Microsoft YaHei", "PingFang SC", Arial, sans-serif;
+  color: #202124;
+  background: linear-gradient(180deg, #ffffff 0%, #eef4f5 100%);
+}
+body.portrait { width: 750px; }
+body.wide { width: 1400px; }
+.sheet { padding: 44px 40px 40px; }
+body.wide .sheet { padding: 46px 56px 40px; }
+.head { border-left: 10px solid #0f766e; padding-left: 22px; margin-bottom: 30px; }
+body.wide .head { display: flex; align-items: flex-end; justify-content: space-between; gap: 40px; }
+.kicker { font-size: 23px; color: #52605f; margin-bottom: 8px; }
+h1 { margin: 0; font-size: 46px; line-height: 1.16; }
+body.wide h1 { font-size: 52px; }
+.subtitle { margin-top: 10px; font-size: 22px; color: #56616a; }
+.metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 24px; }
+body.wide .metrics { grid-template-columns: repeat(4, minmax(170px, 1fr)); margin-bottom: 0; }
+.metric { background: #ffffff; border: 1px solid #d9e3e4; border-radius: 8px; padding: 18px 18px 16px; }
+body.wide .metric { padding: 16px 20px; }
+.label { font-size: 20px; color: #667478; }
+.value { margin-top: 8px; font-size: 34px; font-weight: 700; color: #0b3b3f; line-height: 1.1; }
+body.wide .value { font-size: 32px; }
+.unit { font-size: 19px; font-weight: 400; color: #5b6b6d; margin-left: 2px; }
+.note-line { margin-top: 6px; font-size: 17px; color: #8a979b; }
+.note-line.hi { color: #b45309; }
+.card { background: #ffffff; border: 1px solid #d9e3e4; border-radius: 10px; padding: 22px 24px 18px; margin-bottom: 20px; }
+.card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
+.card-title { font-size: 28px; font-weight: 700; }
+.card-note { font-size: 19px; color: #7b8a8d; }
+.grid-main { display: grid; grid-template-columns: 1fr; gap: 0; }
+body.wide .grid-main { grid-template-columns: 1.58fr 1fr; gap: 24px; align-items: start; }
+body.wide .grid-main > .card { display: flex; flex-direction: column; }
+body.wide .grid-main > .card svg { margin: 0; }
+.trend-foot { margin-top: auto; padding-top: 12px; border-top: 1px dashed #e9eff0; font-size: 19px; color: #7b8a8d; }
+.task { padding: 12px 0 10px; border-bottom: 1px solid #eef2f3; }
+.task:last-child { border-bottom: none; padding-bottom: 2px; }
+.task-line { display: flex; align-items: baseline; gap: 10px; }
+.task-name { font-size: 23px; font-weight: 700; }
+.task-tag { font-size: 16px; color: #7b8a8d; background: #f1f5f5; border-radius: 4px; padding: 2px 7px; }
+.task-cost { margin-left: auto; font-size: 23px; font-weight: 700; color: #0f766e; }
+.bar { height: 9px; margin: 9px 0 6px; border-radius: 99px; background: #eaf0f1; overflow: hidden; }
+.bar span { display: block; height: 100%; border-radius: 99px; background: #0f766e; }
+.task-minor { font-size: 18px; color: #7b8a8d; }
+.empty { padding: 18px 0 10px; font-size: 21px; color: #8a979b; }
+.grid-extra { display: none; }
+body.wide .grid-extra { display: grid; grid-template-columns: 1.15fr 1fr; gap: 24px; align-items: stretch; }
+body.wide .grid-extra .extra-right { display: flex; flex-direction: column; gap: 24px; }
+body.wide .grid-extra > .card,
+body.wide .grid-extra .extra-right > .card { margin-bottom: 0; display: flex; flex-direction: column; }
+body.wide .grid-extra .card-title { font-size: 24px; }
+body.wide .grid-extra .card-head { flex-wrap: wrap; gap: 6px 12px; }
+.card-foot { margin-top: auto; padding-top: 14px; border-top: 1px dashed #e9eff0; font-size: 18px; color: #7b8a8d; }
+.task.compact { padding: 9px 0 7px; }
+.task.compact .task-name { font-size: 21px; }
+.task.compact .task-cost { font-size: 21px; }
+.task.compact .bar { height: 7px; margin: 7px 0 4px; }
+.task.compact .task-minor { font-size: 17px; }
+.cmp-row { display: flex; align-items: center; gap: 12px; margin-bottom: 13px; }
+.cmp-label { flex: 0 0 74px; font-size: 19px; color: #667478; }
+.cmp-bar { flex: 1; height: 10px; border-radius: 99px; background: #eaf0f1; overflow: hidden; }
+.cmp-bar span { display: block; height: 100%; border-radius: 99px; background: #0f766e; }
+.cmp-bar.muted span { background: #a9c0be; }
+.cmp-value { flex: 0 0 auto; font-size: 21px; font-weight: 700; color: #0b3b3f; }
+.cmp-note { margin-top: 4px; font-size: 19px; color: #0f766e; }
+.cmp-note.up { color: #b45309; }
+.stack { display: flex; height: 16px; border-radius: 99px; overflow: hidden; background: #eaf0f1; margin: 4px 0 12px; }
+.seg { display: block; height: 100%; }
+.seg.hit { background: #0f766e; }
+.seg.miss { background: #b45309; }
+.seg.out { background: #94a3b8; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 17px; color: #667478; }
+.legend .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+.dot.hit { background: #0f766e; }
+.dot.miss { background: #b45309; }
+.dot.out { background: #94a3b8; }
+.token-note { margin-top: 10px; font-size: 18px; color: #7b8a8d; }
+.footer { margin-top: 8px; padding-top: 18px; border-top: 1px solid #cad7d8; font-size: 18px; line-height: 1.6; color: #6b7c7f; }
+.footer .warn { color: #b45309; }
+"""
+
+
+def _task_rows_html(tasks: list[TaskCost], total: float) -> str:
+    if not tasks:
+        return '<div class="empty">今天还没有产生开销。</div>'
+    max_cost = max([item.cost for item in tasks] + [0.0001])
+    total = total if total > 0 else sum(item.cost for item in tasks)
+    rows: list[str] = []
+    for item in tasks:
+        width = max(4, min(100, int(round(item.cost / max_cost * 100))))
+        share = (item.cost / total * 100) if total > 0 else 0.0
+        detail = f"{item.requests} 次 · 占 {share:.1f}%" if item.requests else f"占 {share:.1f}%"
+        tag = "" if item.label == item.name else f'<span class="task-tag">{html.escape(item.name)}</span>'
+        rows.append(
+            '<div class="task">'
+            '<div class="task-line">'
+            f'<span class="task-name">{html.escape(item.label)}</span>{tag}'
+            f'<span class="task-cost">{_money_text(item.cost)} 元</span>'
+            '</div>'
+            f'<div class="bar"><span style="width:{width}%"></span></div>'
+            f'<div class="task-minor">{detail}</div>'
+            '</div>'
+        )
+    return "".join(rows)
+
+
+def _week_task_rows_html(items: list[TaskCost], total: float) -> str:
+    if not items:
+        return '<div class="empty">近 7 天还没有产生开销。</div>'
+    max_cost = max([item.cost for item in items] + [0.0001])
+    total = total if total > 0 else sum(item.cost for item in items)
+    rows: list[str] = []
+    for item in items:
+        width = max(4, min(100, int(round(item.cost / max_cost * 100))))
+        share = (item.cost / total * 100) if total > 0 else 0.0
+        tag = "" if item.label == item.name else f'<span class="task-tag">{html.escape(item.name)}</span>'
+        rows.append(
+            '<div class="task compact">'
+            '<div class="task-line">'
+            f'<span class="task-name">{html.escape(item.label)}</span>{tag}'
+            f'<span class="task-cost">{_money_text(item.cost)} 元</span>'
+            '</div>'
+            f'<div class="bar"><span style="width:{width}%"></span></div>'
+            f'<div class="task-minor">占 {share:.0f}%</div>'
+            '</div>'
+        )
+    return "".join(rows)
+
+
+def _week_compare_html(week_cost: float, prev_week_cost: float) -> str:
+    if week_cost <= 0 and prev_week_cost <= 0:
+        return '<div class="empty">数据不足，还看不出周对比。</div>'
+    peak = max(week_cost, prev_week_cost, 0.0001)
+    week_width = max(3, min(100, int(round(week_cost / peak * 100))))
+    prev_width = max(3, min(100, int(round(prev_week_cost / peak * 100)))) if prev_week_cost > 0 else 0
+    if prev_week_cost > 0:
+        delta = (week_cost - prev_week_cost) / prev_week_cost * 100.0
+        if abs(delta) < 0.5:
+            delta_text, delta_class = "与上周基本持平", ""
+        elif delta > 0:
+            delta_text, delta_class = f"较上周 ↑ {delta:.1f}%", " up"
+        else:
+            delta_text, delta_class = f"较上周 ↓ {abs(delta):.1f}%", " down"
+    else:
+        delta_text, delta_class = "上周无记录", ""
+    return "".join(
+        [
+            '<div class="cmp-row"><span class="cmp-label">近 7 天</span>'
+            f'<div class="cmp-bar"><span style="width:{week_width}%"></span></div>'
+            f'<span class="cmp-value">{_money_text(week_cost)} 元</span></div>',
+            '<div class="cmp-row"><span class="cmp-label">前 7 天</span>'
+            f'<div class="cmp-bar muted"><span style="width:{prev_width}%"></span></div>'
+            f'<span class="cmp-value">{_money_text(prev_week_cost)} 元</span></div>',
+            f'<div class="cmp-note{delta_class}">{delta_text}</div>',
+        ]
+    )
+
+
+def _token_mix_html(data: TrendData) -> str:
+    hit, miss, out = data.today_hit, data.today_miss, data.today_out
+    total = hit + miss + out
+    if total <= 0:
+        return '<div class="empty">今天还没有 token 记录。</div>'
+    segments = [
+        f'<span class="seg {cls}" style="width:{value / total * 100:.2f}%"></span>'
+        for value, cls in ((hit, "hit"), (miss, "miss"), (out, "out"))
+        if value > 0
+    ]
+    legend = "".join(
+        f'<span><i class="dot {cls}"></i>{name} {_token_text(value)}</span>'
+        for value, cls, name in ((hit, "hit", "命中"), (miss, "miss", "未命中"), (out, "out", "输出"))
+    )
+    hit_rate = hit / total * 100
+    return (
+        f'<div class="stack">{"".join(segments)}</div>'
+        f'<div class="legend">{legend}</div>'
+        f'<div class="token-note">缓存命中率 {hit_rate:.1f}%</div>'
+    )
+
+
+def _build_trend_html(data: TrendData, layout: str, days_count: int, title: str = "近期消耗分析") -> str:
+    layout = _normalize_layout(layout) or LAYOUT_PORTRAIT
+    is_wide = layout == LAYOUT_WIDE
+    days = data.days or []
+    count = max(1, int(days_count or len(days) or 1))
+    total = data.total_cost
+    avg = total / count if count else 0.0
+    today = data.today_cost
+    peak = max(days, key=lambda item: item.cost) if days else TrendDay(day="")
+    now_text = datetime.now().strftime("%Y年%m月%d日 %H:%M")
+    ratio_text = f"相当于日均的 {today / avg * 100:.0f}%" if avg > 0 else "今日暂无开销"
+    ratio_class = "" if avg <= 0 or today <= avg else " hi"
+
+    metrics = f"""<section class="metrics">
+  <div class="metric"><div class="label">今日开销</div><div class="value">{_money_text(today)}<span class="unit"> 元</span></div><div class="note-line{ratio_class}">{ratio_text}</div></div>
+  <div class="metric"><div class="label">近 {count} 天合计</div><div class="value">{_money_text(total)}<span class="unit"> 元</span></div><div class="note-line">日均 {_money_text(avg)} 元</div></div>
+  <div class="metric"><div class="label">今日请求</div><div class="value">{data.today_requests}<span class="unit"> 次</span></div><div class="note-line">近 {count} 天共 {data.total_requests} 次</div></div>
+</section>"""
+
+    chart_h = 300 if not is_wide else 560
+    chart = _trend_chart_svg(days, 726 if is_wide else 622, chart_h)
+    peak_text = f"峰值 {_money_text(peak.cost)} 元（{peak.day[5:]}）" if peak.cost > 0 else "暂无数据"
+    positive_days = [item for item in days if item.cost > 0]
+    low = min(positive_days, key=lambda item: item.cost) if positive_days else None
+    if positive_days:
+        trend_foot = (
+            '<div class="trend-foot">'
+            f"日均 {avg:.2f} 元　·　最高 {peak.cost:.2f} 元（{peak.day[5:]}）　·　最低 {low.cost:.2f} 元（{low.day[5:]}）"
+            "</div>"
+        )
+    else:
+        trend_foot = f'<div class="trend-foot">近 {count} 天暂无消耗记录</div>'
+    trend_card = (
+        '<div class="card">'
+        '<div class="card-head"><div class="card-title">每日消耗趋势</div>'
+        f'<div class="card-note">{peak_text}</div></div>'
+        f'{chart}{trend_foot}'
+        '</div>'
+    )
+    task_card = (
+        '<div class="card">'
+        '<div class="card-head"><div class="card-title">今日开销 · 按任务</div>'
+        f'<div class="card-note">合计 {_money_text(today)} 元</div></div>'
+        f'{_task_rows_html(data.tasks, today)}'
+        '</div>'
+    )
+
+    warning_html = ""
+    if data.warnings:
+        warning_html = '<div class="warn">' + html.escape("；".join(data.warnings)) + "</div>"
+    note_text = data.note or "成本统计口径与今日财报一致"
+
+    if is_wide:
+        head = f"""<section class="head">
+  <div>
+    <div class="kicker">{html.escape(now_text)} · 截至此刻</div>
+    <h1>{html.escape(title)}</h1>
+    <div class="subtitle">近 {count} 天每日成本与今日任务开销</div>
+  </div>
+  {metrics}
+</section>"""
+    else:
+        head = f"""<section class="head">
+  <div class="kicker">{html.escape(now_text)} · 截至此刻</div>
+  <h1>{html.escape(title)}</h1>
+  <div class="subtitle">近 {count} 天每日成本与今日任务开销</div>
+</section>
+{metrics}"""
+
+    extra_grid = ""
+    if is_wide:
+        week_days = days[-7:]
+        week_peak = max(week_days, key=lambda item: item.cost) if week_days else None
+        week_foot = (
+            f"近 7 天日均 {data.week_cost / 7:.2f} 元　·　最高 {_money_text(week_peak.cost)} 元（{week_peak.day[5:]}）"
+            if week_peak and week_peak.cost > 0
+            else ""
+        )
+        extra_grid = (
+            '<div class="grid-extra">'
+            '<div class="card">'
+            '<div class="card-head"><div class="card-title">近 7 天任务开销</div>'
+            f'<div class="card-note">合计 {_money_text(data.week_cost)} 元</div></div>'
+            f"{_week_task_rows_html(data.week_tasks, data.week_cost)}"
+            "</div>"
+            '<div class="extra-right">'
+            '<div class="card">'
+            '<div class="card-head"><div class="card-title">本周与上周</div>'
+            '<div class="card-note">近 7 天 vs 前 7 天</div></div>'
+            f"{_week_compare_html(data.week_cost, data.prev_week_cost)}"
+            f'<div class="card-foot">{week_foot}</div>'
+            "</div>"
+            '<div class="card">'
+            '<div class="card-head"><div class="card-title">今日 token 结构</div>'
+            f'<div class="card-note">共 {_token_text(data.today_hit + data.today_miss + data.today_out)} token</div></div>'
+            f"{_token_mix_html(data)}"
+            f'<div class="card-foot">今日请求 {data.today_requests} 次</div>'
+            "</div>"
+            "</div>"
+            "</div>"
+        )
+
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>{_TREND_CSS}</style>
+</head>
+<body class="{'wide' if is_wide else 'portrait'}">
+<main class="sheet">
+{head}
+<div class="grid-main">
+{trend_card}
+{task_card}
+</div>
+{extra_grid}
+<div class="footer">{html.escape(note_text)}{warning_html}</div>
+</main>
+</body>
+</html>"""
+
+
+async def _render_html_image(ctx: Any, html_doc: str, width: int, height: int = 480) -> Any:
+    """通用 HTML→PNG；渲染能力不可用时返回 None。"""
+    renderer = _get_path(ctx, "render")
+    html2png = getattr(renderer, "html2png", None)
+    if not callable(html2png):
+        return None
+    try:
+        return await _maybe_await(
+            html2png(
+                html_doc,
+                selector="body",
+                viewport={"width": width, "height": height},
+                device_scale_factor=1.0,
+                full_page=True,
+            )
+        )
+    except TypeError:
+        try:
+            return await _maybe_await(html2png(html_doc))
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
+async def _render_report_trend_image(ctx: Any, config: Any) -> list[Any]:
+    """财报附带用：开启 trend.in_report 时渲染一张消耗分析图。
+
+    失败只记日志、返回空列表，不能让附带图把当日财报本身拖下水。
+    """
+    trend_config = getattr(config, "trend", None)
+    if not bool(getattr(trend_config, "in_report", False)):
+        return []
+    try:
+        layout = (
+            _normalize_layout(getattr(trend_config, "report_layout", ""))
+            or _normalize_layout(getattr(trend_config, "layout", ""))
+            or LAYOUT_PORTRAIT
+        )
+        data = _collect_trend_data(config)
+        html_doc = _build_trend_html(
+            data,
+            layout,
+            len(data.days) or int(getattr(trend_config, "days", 30) or 30),
+            str(getattr(trend_config, "title", "") or "近期消耗分析"),
+        )
+        image = await _render_html_image(ctx, html_doc, _layout_width(layout))
+        if image is None or not _extract_image_base64(image):
+            _log(ctx, "warning", "财报附带消耗分析渲染失败，本次跳过")
+            return []
+        return [image]
+    except Exception as exc:
+        _log(ctx, "warning", f"财报附带消耗分析生成失败: {exc}")
+        return []
+
+
+def _trend_summary_text(data: TrendData) -> str:
+    count = len(data.days) or 1
+    avg = data.total_cost / count
+    parts = [
+        f"近 {count} 天共消耗 {data.total_cost:.4f} 元，日均 {avg:.4f} 元；今日 {data.today_cost:.4f} 元。"
+    ]
+    if data.tasks:
+        top = "、".join(f"{item.label} {item.cost:.4f} 元" for item in data.tasks[:3])
+        parts.append(f"今日主要开销：{top}。")
+    return "".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -4592,6 +5574,67 @@ def _normalize_mode(mode: str) -> str:
     if normalized in {"麦晨风", "maichenfeng", "mai-chenfeng", "huchenfeng", "fun"}:
         return REPORT_MODE_MAICHENFENG
     return REPORT_MODE_DEFAULT
+
+
+_TREND_LAYOUT_WORDS = (
+    "大屏",
+    "横屏",
+    "横版",
+    "电脑",
+    "wide",
+    "desktop",
+    "landscape",
+    "竖屏",
+    "竖版",
+    "手机",
+    "portrait",
+    "phone",
+    "mobile",
+)
+
+
+def _normalize_layout(layout: Any) -> str:
+    key = str(layout or "").strip().lower()
+    if key in {"大屏", "横屏", "横版", "电脑", "wide", "desktop", "landscape", "pc"}:
+        return LAYOUT_WIDE
+    if key in {"竖屏", "竖版", "手机", "portrait", "phone", "mobile"}:
+        return LAYOUT_PORTRAIT
+    return ""
+
+
+def _get_member(obj: Any, name: str) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
+def _extract_layout_argument(message: Any, kwargs: dict[str, Any]) -> str:
+    """取出 /消耗 后面的版式参数，兼容「/消耗 大屏」与「/消耗大屏」两种写法。"""
+    for obj in (kwargs, message):
+        for key in ("layout", "matched_groups", "groups", "arg", "args"):
+            value = _get_member(obj, key)
+            if isinstance(value, dict):
+                value = value.get("layout")
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    text = _first_present(
+        _get_path(kwargs, "content"),
+        _get_path(kwargs, "text"),
+        _get_path(kwargs, "raw_message"),
+        _get_path(kwargs, "message.content"),
+        _get_path(message, "content"),
+        _get_path(message, "raw_message"),
+    )
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    tokens = text.strip().split()
+    if len(tokens) > 1:
+        return tokens[-1]
+    head = tokens[0].lower()
+    for word in _TREND_LAYOUT_WORDS:
+        if head.endswith(word):
+            return word
+    return ""
 
 
 def _seconds_until(time_text: str) -> float:
