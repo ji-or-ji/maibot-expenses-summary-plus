@@ -2,7 +2,7 @@ __pycache__/
 *.pyc
 data/
 exchange_rate.json
-/config.toml
+config.toml
 *.bak*
 
 _preview/
